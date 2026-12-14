@@ -230,12 +230,25 @@ operator-voice profile-sync_status # local/remote generation + publish status
 operator-voice profile-reconcile   # merge disjoint typed changes; conflicting corrections queue for review, never auto-merged
 ```
 
-When the profile remote is enrolled in the fleet merge-safety ruleset (PR required on
-`main`), `profile-publish` automatically opens a governed PR on branch
-`publish/<generation_id>`, waits for `pr-automation / verify` and the reviewer App squash-merge
-(default wait: 600s; override with `OVT_PROFILE_PR_WAIT_SECONDS`), then realigns local sync state
-to the merged `main` head. It never calls `gh pr merge` — merge stays the reviewer App's job.
-Direct push still works when the remote allows it.
+For a private GitHub replica (SSH shorthand or HTTPS), OVT opens a ready PR on
+`publish/<generation_id>` and returns `PENDING_PUBLICATION` immediately. A human repository
+administrator checks the unchanged base, single proposal commit and profile-only changes,
+then chooses **Squash and merge**. No controller or CI is needed for this private workflow.
+Respect any additional repository protections. Agents never merge or change auto-merge.
+Use the same process for an open proposal left by the retired controller. Keep the local
+proposal branch until verification completes. Never replace its commit or rebase the PR.
+
+The next `profile-pull` or publish retry checks the GitHub PR, single parent, exact
+proposal tree and generation before recording `PUBLISHED`. It requires a matching
+GitHub User account with current repository admin permission and no auto-merge metadata.
+Those checks cannot prove who used the account or its permission at merge time.
+The operator is responsible for performing the squash manually.
+An unchanged replica can reuse a previously published checkpoint for that exact
+commit and generation. A restored copy alone cannot establish publication.
+Check `profile-sync_status` afterward. If proof is missing or inconsistent, inspect the
+original PR and local clone before continuing. Do not recreate the proposal or reset progress.
+`OVT_PROFILE_PR_WAIT_SECONDS` allows an explicit bounded wait. Other Git backends retain
+their plain push path. Toolkit source PRs follow [source delivery](ci-delivery.md).
 
 `profile-publish`/`pull`/`restore` never force-push and never silently resolve a real conflict — a
 divergent head is surfaced, not overwritten.
