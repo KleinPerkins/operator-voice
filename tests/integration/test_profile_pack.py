@@ -524,6 +524,22 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
                 ("api", "repos/Example/profile/collaborators/human/permission"): permission}[args]
 
     monkeypatch.setattr(profile_pack, "_github_json", evidence)
+    # A merge observed by GitHub just after the first fetch needs a fresh
+    # main read even though the proposal branch has already been deleted.
+    prs[0]["state"] = "MERGED"
+    _run(clone, "update-ref", "refs/remotes/origin/main", base, merged)
+    original_run = profile_pack._run_git
+    fetches = []
+    def race(path, *args):
+        if args == ("fetch", "origin"):
+            fetches.append(args)
+            if len(fetches) == 1:
+                return subprocess.CompletedProcess(args, 0, "", "")
+        return original_run(path, *args)
+    with monkeypatch.context() as patch:
+        patch.setattr(profile_pack, "_run_git", race)
+        assert resume().pushed_sha == merged
+        assert len(fetches) == 2
     assert resume().pushed_sha == merged
     for record, key, value in [(permission, "permission", "write"), (user, "type", "Bot"),
                                (user, "id", 2), (rest, "auto_merge", {}), (graph, "autoMergeRequest", {}),

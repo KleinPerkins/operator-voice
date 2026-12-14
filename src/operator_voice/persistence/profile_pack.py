@@ -438,7 +438,7 @@ def _verify_manual_merge(repo_path: Path, slug: str, branch: str, generation: st
     user = permission["user"]
     if not (permission["permission"] == "admin" and user["type"] == "User"
             and user["login"] == actor["login"] and user["id"] == actor["id"]):
-        raise ProfilePackError("profile merger must be a human repository administrator")
+        raise ProfilePackError("expected a GitHub User with current repository admin permission")
     return row["number"]
 
 
@@ -513,15 +513,11 @@ def try_finalize_pending_publication(
         )
 
     publish_branch = f"publish/{generation_id}"
-    branch_ref = _run_git(repo_path, "ls-remote", "--heads", "origin", publish_branch)
-    if branch_ref.returncode:
-        raise ProfilePackError("could not inspect pending publication branch")
-    if not branch_ref.stdout.strip():
-        if _run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{publish_branch}").returncode == 0:
-            raise ProfilePackError("pending proposal missing remotely; inspect before retrying")
-        return None
-
+    # GitHub can delete the remote branch on squash. Look up the PR by its
+    # historical head name even if it disappeared after our initial fetch.
     remote_url = _origin_remote_url(repo_path)
+    if not remote_url.startswith(("git@github.com:", "https://github.com/")):
+        return None
     repo_slug = _github_repo_slug(remote_url)
 
     existing = _run_gh(
@@ -535,6 +531,8 @@ def try_finalize_pending_publication(
 
     if merged_prs and not open_prs:
         pr = merged_prs[-1]
+        if _run_git(repo_path, "fetch", "origin").returncode:
+            raise ProfilePackError("cannot refresh profile after concurrent merge")
         published = _published_outcome_if_remote_has_generation(
             repo_path,
             generation_id=generation_id,
@@ -550,6 +548,8 @@ def try_finalize_pending_publication(
     if not open_prs:
         if prs:
             raise ProfilePackError("publication PR closed without a verified merge")
+        if _run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{publish_branch}").returncode == 0:
+            raise ProfilePackError("retained proposal has no matching PR; inspect before retrying")
         return None
 
     _check_proposal(repo_path, publish_branch, branch, open_prs)
