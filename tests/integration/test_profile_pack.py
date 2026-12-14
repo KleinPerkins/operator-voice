@@ -482,6 +482,8 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
     assert result.status == SyncStatus.PENDING_PUBLICATION and result.pr_number == 7
     assert "manual squash" in result.detail
     assert _run(bare_remote, "rev-parse", "main").stdout.strip() == base
+    assert _run(clone, "rev-parse", "main").stdout.strip() == base
+    assert _run(clone, "rev-parse", "HEAD").stdout.strip() == base
     head = _run(clone, "rev-parse", "publish/gen_test").stdout.strip()
 
     def resume():
@@ -541,6 +543,10 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
         assert resume().pushed_sha == merged
         assert len(fetches) == 2
     assert resume().pushed_sha == merged
+    _run(clone, "update-ref", "refs/remotes/origin/main", base, merged)
+    unchanged = profile_pack.commit_and_push(clone, generation_id="gen_test", commit_message="unchanged",
+                                             expected_parent_sha=base)
+    assert unchanged.pushed_sha == merged
     for record, key, value in [(permission, "permission", "write"), (user, "type", "Bot"),
                                (user, "id", 2), (rest, "auto_merge", {}), (graph, "autoMergeRequest", {}),
                                (graph, "headRefOid", base), (rest["base"], "sha", head),

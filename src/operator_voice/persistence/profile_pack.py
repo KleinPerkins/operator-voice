@@ -610,6 +610,13 @@ def deliver_via_pull_request(
             raise ProfilePackError("cannot retain local profile proposal")
     elif retained.stdout.strip() != commit_sha:
         raise ProfilePackError("refusing to replace an existing profile proposal")
+    # The proposal is now anchored independently. Restore the disposable
+    # staging clone to the recorded base before exposing the PR to the operator.
+    recorded_base = current_remote_head(repo_path, branch)
+    parents = _run_git(repo_path, "show", "-s", "--format=%P", commit_sha)
+    if not recorded_base or parents.returncode or parents.stdout.strip() != recorded_base:
+        raise ProfilePackError("proposal does not have the expected single parent")
+    sync_clone_to_remote(repo_path, branch=branch)
     remote = _run_git(repo_path, "ls-remote", "--heads", "origin", f"refs/heads/{publish_branch}")
     if remote.returncode or (remote.stdout.strip() and remote.stdout.split()[0] != commit_sha):
         raise ProfilePackError("remote profile proposal is unavailable or changed")
@@ -652,7 +659,6 @@ def deliver_via_pull_request(
     if not _wait_for_pr_merge(
         repo_slug, pr_number, timeout_seconds=timeout, cancel_check=cancel_check,
     ):
-        _run_git(repo_path, "checkout", branch)
         return PublishOutcome(
             status=SyncStatus.PENDING_PUBLICATION,
             pushed_sha=None,
@@ -713,6 +719,8 @@ def commit_and_push(
     diff_check = _run_git(repo_path, "diff", "--cached", "--quiet")
     if diff_check.returncode == 0:
         if generation_id and _origin_remote_url(repo_path).startswith(("git@github.com:", "https://github.com/")):
+            if _run_git(repo_path, "fetch", "origin").returncode:
+                raise ProfilePackError("cannot refresh profile before verifying unchanged content")
             confirmed = _published_outcome_if_remote_has_generation(
                 repo_path, generation_id=generation_id, branch=branch, detail="verified existing publication",
             )
