@@ -471,9 +471,13 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
             return subprocess.CompletedProcess(args, 0, '{"private":true,"full_name":"Example/profile"}', "")
         if args[:2] == ("pr", "list"):
             return subprocess.CompletedProcess(args, 0, json.dumps(prs), "")
+        if args[:3] == ("pr", "view", "7"):
+            return subprocess.CompletedProcess(args, 0, json.dumps(prs[0]), "")
         assert args[:2] == ("pr", "create") and not prs
         assert "human repository administrator" in args[-1] and "pr-automation" not in args[-1]
-        prs.append({"number": 7, "url": url, "state": "OPEN"})
+        prs.append(dict(number=7, url=url, state="OPEN", baseRefName="main", baseRefOid=base,
+                        headRefOid=_run(bare_remote, "rev-parse", "publish/gen_test").stdout.strip(),
+                        isDraft=False, isCrossRepository=False, autoMergeRequest=None))
         return subprocess.CompletedProcess(args, 0, url, "")
 
     monkeypatch.setattr(profile_pack, "_run_gh", gh)
@@ -489,8 +493,7 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
     def resume():
         return profile_pack.try_finalize_pending_publication(clone, generation_id="gen_test")
 
-    prs[0].update(headRefOid=head, baseRefName="main", baseRefOid=base, isCrossRepository=False,
-                  isDraft=False, autoMergeRequest=None)
+    assert prs[0]["headRefOid"] == head
     assert resume().status == SyncStatus.PENDING_PUBLICATION
     for key, value in [("isDraft", True), ("headRefOid", base), ("autoMergeRequest", {}), ("baseRefOid", head)]:
         with monkeypatch.context() as patch:
@@ -545,8 +548,15 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
     assert resume().pushed_sha == merged
     _run(clone, "update-ref", "refs/remotes/origin/main", base, merged)
     unchanged = profile_pack.commit_and_push(clone, generation_id="gen_test", commit_message="unchanged",
-                                             expected_parent_sha=base)
+                                             expected_parent_sha=base, pending_proposal=True)
     assert unchanged.pushed_sha == merged
+    second = tmp_path / "second"
+    profile_pack.ensure_clone(second, str(bare_remote))
+    assert profile_pack.commit_and_push(second, generation_id="gen_test", commit_message="no changes",
+                                        expected_parent_sha=merged).pushed_sha == merged
+    with pytest.raises(profile_pack.ProfilePackError, match="retained"):
+        profile_pack.commit_and_push(second, generation_id="gen_test", commit_message="pending",
+                                     expected_parent_sha=merged, pending_proposal=True)
     for record, key, value in [(permission, "permission", "write"), (user, "type", "Bot"),
                                (user, "id", 2), (rest, "auto_merge", {}), (graph, "autoMergeRequest", {}),
                                (graph, "headRefOid", base), (rest["base"], "sha", head),

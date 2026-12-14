@@ -478,7 +478,7 @@ def _check_proposal(repo_path: Path, source: str, branch: str, rows: list) -> No
     row = rows[0]
     retained = _run_git(repo_path, "show", "-s", "--format=%H %P", f"refs/heads/{source}")
     base = current_remote_head(repo_path, branch)
-    if (len(rows) != 1 or retained.returncode or not base or row["baseRefName"] != branch
+    if (len(rows) != 1 or row["state"] != "OPEN" or retained.returncode or not base or row["baseRefName"] != branch
             or row["isCrossRepository"] is not False or row["isDraft"] is not False
             or row["autoMergeRequest"] is not None or row["baseRefOid"] != base
             or retained.stdout.split() != [row["headRefOid"], base]):
@@ -654,6 +654,10 @@ def deliver_via_pull_request(
             raise ProfilePackError(f"gh pr create failed: {create.stderr.strip()}")
         pr_url = create.stdout.strip()
         pr_number = int(pr_url.rstrip("/").split("/")[-1])
+        created_pr = _github_json("pr", "view", str(pr_number), "--repo", repo_slug, "--json", _PR_FIELDS)
+        if created_pr["number"] != pr_number:
+            raise ProfilePackError("unexpected publication PR number")
+        _check_proposal(repo_path, publish_branch, branch, [created_pr])
 
     timeout = _pr_wait_seconds(pr_wait_seconds)
     if not _wait_for_pr_merge(
@@ -691,6 +695,7 @@ def commit_and_push(
     branch: str = "main",
     commit_message: str,
     expected_parent_sha: Optional[str],
+    pending_proposal: bool = False,
     generation_id: Optional[str] = None,
     pr_wait_seconds: Optional[int] = None,
     cancel_check: Optional[Callable[[], None]] = None,
@@ -721,6 +726,16 @@ def commit_and_push(
         if generation_id and _origin_remote_url(repo_path).startswith(("git@github.com:", "https://github.com/")):
             if _run_git(repo_path, "fetch", "origin").returncode:
                 raise ProfilePackError("cannot refresh profile before verifying unchanged content")
+            if not pending_proposal:
+                # An already synchronized clone can predate manual publication
+                # or belong to a different device. No proposal is being acknowledged.
+                remote_head = current_remote_head(repo_path, branch)
+                local = _run_git(repo_path, "rev-parse", "HEAD")
+                if (not remote_head or local.returncode or local.stdout.strip() != remote_head
+                        or (read_manifest(repo_path) or {}).get("generation_id") != generation_id):
+                    raise ProfilePackError("unchanged profile is not synchronized with remote")
+                return PublishOutcome(status=SyncStatus.PUBLISHED, pushed_sha=remote_head,
+                                      detail="already synchronized; no proposal pending")
             confirmed = _published_outcome_if_remote_has_generation(
                 repo_path, generation_id=generation_id, branch=branch, detail="verified existing publication",
             )

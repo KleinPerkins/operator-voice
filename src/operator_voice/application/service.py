@@ -2444,6 +2444,8 @@ class OperatorVoiceService:
                     clone_dir,
                     commit_message=f"publish generation {generation.generation_id}",
                     expected_parent_sha=expected_parent,
+                    pending_proposal=(pending_sync == SyncStatus.PENDING_PUBLICATION
+                                      and pending_generation_id == generation.generation_id),
                     generation_id=generation.generation_id,
                     pr_wait_seconds=pr_wait_seconds,
                     cancel_check=_pr_wait_checkpoint,
