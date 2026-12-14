@@ -452,92 +452,90 @@ def test_commit_and_push_falls_back_to_pr_delivery(bare_remote, tmp_path, monkey
     assert calls and calls[0]["generation_id"] == "gen_pr"
 
 
-def test_deliver_via_pull_request_waits_for_merge(bare_remote, tmp_path, monkeypatch):
-    clone_dir = tmp_path / "clone-deliver"
-    profile_pack.ensure_clone(clone_dir, str(bare_remote))
-    (clone_dir / "profile").mkdir(exist_ok=True)
-    (clone_dir / "profile" / "manifest.json").write_text('{"generation_id":"gen_deliver"}\n')
-    _run(clone_dir, "add", "profile/manifest.json")
-    _run(clone_dir, "commit", "-m", "publish generation gen_deliver")
-    _run(clone_dir, "push", "-u", "origin", "main")
-    publish_sha = _run(clone_dir, "rev-parse", "HEAD").stdout.strip()
+def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
+    clone = tmp_path / "proposal"
+    profile_pack.ensure_clone(clone, str(bare_remote))
+    _run(clone, "commit", "--allow-empty", "-m", "base")
+    _run(clone, "push", "origin", "main")
+    base = _run(clone, "rev-parse", "HEAD").stdout.strip()
+    (clone / "profile").mkdir()
+    manifest = clone / "profile/manifest.json"
+    manifest.write_text(json.dumps({"generation_id": "gen_test", "git_parent_sha": base}))
+    monkeypatch.setattr(profile_pack, "_origin_remote_url", lambda _: "git@github.com:Example/profile.git")
+    monkeypatch.delenv("OVT_PROFILE_PR_WAIT_SECONDS", raising=False)
+    prs = []
+    url = "https://github.com/Example/profile/pull/7"
 
-    monkeypatch.setattr(profile_pack, "_origin_remote_url", lambda _path: "git@github.com:Example/profile.git")
-    view_calls = {"count": 0}
-
-    def _fake_gh(*args: str) -> subprocess.CompletedProcess:
+    def gh(*args):
+        if args == ("api", "repos/Example/profile"):
+            return subprocess.CompletedProcess(args, 0, '{"private":true,"full_name":"Example/profile"}', "")
         if args[:2] == ("pr", "list"):
-            return subprocess.CompletedProcess(args, 0, "[]", "")
-        if args[:2] == ("pr", "create"):
-            return subprocess.CompletedProcess(args, 0, "https://github.com/Example/profile/pull/7\n", "")
-        if args[:2] == ("pr", "view"):
-            view_calls["count"] += 1
-            state = "MERGED" if view_calls["count"] >= 1 else "OPEN"
-            return subprocess.CompletedProcess(
-                args, 0, json.dumps({"state": state, "mergedAt": "2026-01-01T00:00:00Z"}), "",
-            )
-        raise AssertionError(f"unexpected gh invocation: {args}")
+            return subprocess.CompletedProcess(args, 0, json.dumps(prs), "")
+        assert args[:2] == ("pr", "create") and not prs
+        assert "human repository administrator" in args[-1] and "pr-automation" not in args[-1]
+        prs.append({"number": 7, "url": url, "state": "OPEN"})
+        return subprocess.CompletedProcess(args, 0, url, "")
 
-    monkeypatch.setattr(profile_pack, "_run_gh", _fake_gh)
+    monkeypatch.setattr(profile_pack, "_run_gh", gh)
+    result = profile_pack.commit_and_push(clone, generation_id="gen_test", commit_message="pack",
+                                          expected_parent_sha=base)
+    assert result.status == SyncStatus.PENDING_PUBLICATION and result.pr_number == 7
+    assert "manual squash" in result.detail
+    assert _run(bare_remote, "rev-parse", "main").stdout.strip() == base
+    head = _run(clone, "rev-parse", "publish/gen_test").stdout.strip()
 
-    real_run_git = profile_pack._run_git
+    def resume():
+        return profile_pack.try_finalize_pending_publication(clone, generation_id="gen_test")
 
-    def _merge_on_publish_branch(repo_path: Path, *args: str) -> subprocess.CompletedProcess:
-        if args[:3] == ("push", "-u", "origin") and len(args) > 3 and args[3].startswith("publish/"):
-            real_run_git(repo_path, "push", "origin", f"{publish_sha}:main")
-            real_run_git(repo_path, "push", "origin", f"HEAD:{args[3]}")
-            return subprocess.CompletedProcess(args, 0, "", "")
-        return real_run_git(repo_path, *args)
+    prs[0].update(headRefOid=head, baseRefName="main", baseRefOid=base, isCrossRepository=False,
+                  isDraft=False, autoMergeRequest=None)
+    assert resume().status == SyncStatus.PENDING_PUBLICATION
+    for key, value in [("isDraft", True), ("headRefOid", base), ("autoMergeRequest", {}), ("baseRefOid", head)]:
+        with monkeypatch.context() as patch:
+            patch.setitem(prs[0], key, value)
+            with pytest.raises(profile_pack.ProfilePackError):
+                resume()
+    prs[0]["state"] = "CLOSED"
+    with pytest.raises(profile_pack.ProfilePackError, match="closed"):
+        resume()
+    with pytest.raises(profile_pack.ProfilePackError, match="replace"):
+        profile_pack.deliver_via_pull_request(clone, generation_id="gen_test", commit_message="retry")
+    assert _run(bare_remote, "rev-parse", "publish/gen_test").stdout.strip() == head
 
-    monkeypatch.setattr(profile_pack, "_run_git", _merge_on_publish_branch)
+    # Simulate the operator squash and automatic branch deletion in disposable Git.
+    _run(clone, "merge", "--squash", "publish/gen_test")
+    _run(clone, "commit", "-m", "manual squash")
+    merged = _run(clone, "rev-parse", "HEAD").stdout.strip()
+    _run(clone, "push", "origin", "main", ":publish/gen_test")
+    user = dict(login="human", id=1, type="User", node_id="user")
+    repo = dict(full_name="Example/profile", private=True)
+    graph = dict(number=7, headRefOid=head, baseRefName="main", baseRefOid=base,
+                 mergeCommit=dict(oid=merged), autoMergeRequest=None,
+                 mergedBy=dict(login="human", id="user", is_bot=False))
+    rest = dict(number=7, merged=True, merge_commit_sha=merged, commits=1, auto_merge=None,
+                base=dict(repo=repo, ref="main", sha=base), head=dict(repo=repo, ref="publish/gen_test", sha=head),
+                merged_by=user)
+    permission = dict(permission="admin", user=user.copy())
 
-    outcome = profile_pack.deliver_via_pull_request(
-        clone_dir,
-        generation_id="gen_deliver",
-        commit_message="publish generation gen_deliver",
-        pr_wait_seconds=30,
-    )
-    assert outcome.status == SyncStatus.PUBLISHED
-    assert outcome.pr_number == 7
-    assert outcome.pushed_sha == publish_sha
-    assert _run(clone_dir, "rev-parse", "HEAD").stdout.strip() == publish_sha
+    def evidence(*args):
+        if args[:2] == ("pr", "list") and "merged" in args:
+            return [graph]
+        return {("api", "repos/Example/profile/pulls/7"): rest,
+                ("api", "repos/Example/profile/collaborators/human/permission"): permission}[args]
 
-
-def test_deliver_via_pull_request_force_updates_existing_publish_branch(bare_remote, tmp_path, monkeypatch):
-    clone_dir = tmp_path / "clone-retry"
-    profile_pack.ensure_clone(clone_dir, str(bare_remote))
-    (clone_dir / "profile").mkdir(exist_ok=True)
-    (clone_dir / "profile" / "manifest.json").write_text('{"generation_id":"gen_retry"}\n')
-    _run(clone_dir, "add", "profile/manifest.json")
-    _run(clone_dir, "commit", "-m", "publish generation gen_retry")
-    _run(clone_dir, "push", "-u", "origin", "main")
-    _run(clone_dir, "branch", "publish/gen_retry")
-    _run(clone_dir, "push", "-u", "origin", "publish/gen_retry")
-    (clone_dir / "profile" / "manifest.json").write_text('{"generation_id":"gen_retry","v":2}\n')
-    _run(clone_dir, "add", "profile/manifest.json")
-    _run(clone_dir, "commit", "-m", "publish generation gen_retry update")
-
-    monkeypatch.setattr(profile_pack, "_origin_remote_url", lambda _path: "git@github.com:Example/profile.git")
-    monkeypatch.setattr(
-        profile_pack,
-        "_run_gh",
-        lambda *args: subprocess.CompletedProcess(
-            args, 0,
-            "[]" if args[:2] == ("pr", "list") else "https://github.com/Example/profile/pull/8\n",
-            "",
-        ),
-    )
-    monkeypatch.setattr(
-        profile_pack,
-        "_wait_for_pr_merge",
-        lambda *_a, **_k: True,
-    )
-
-    outcome = profile_pack.deliver_via_pull_request(
-        clone_dir,
-        generation_id="gen_retry",
-        commit_message="publish generation gen_retry update",
-        pr_wait_seconds=1,
-    )
-    assert outcome.status == SyncStatus.PUBLISHED
-    assert outcome.pr_number == 8
+    monkeypatch.setattr(profile_pack, "_github_json", evidence)
+    assert resume().pushed_sha == merged
+    for record, key, value in [(permission, "permission", "write"), (user, "type", "Bot"),
+                               (user, "id", 2), (rest, "auto_merge", {}), (graph, "autoMergeRequest", {}),
+                               (graph, "headRefOid", base), (rest["base"], "sha", head),
+                               (rest, "merge_commit_sha", head)]:
+        with monkeypatch.context() as patch:
+            patch.setitem(record, key, value)
+            with pytest.raises(profile_pack.ProfilePackError):
+                resume()
+    (clone / "extra").write_text("unexpected change")
+    _run(clone, "add", "extra")
+    _run(clone, "commit", "--amend", "--no-edit")
+    altered = _run(clone, "rev-parse", "HEAD").stdout.strip()
+    with pytest.raises(profile_pack.ProfilePackError, match="proposal tree"):
+        profile_pack._verify_manual_merge(clone, "Example/profile", "main", "gen_test", altered, base, 7)

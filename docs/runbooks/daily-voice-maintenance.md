@@ -60,3 +60,9 @@ state or accept an unrelated checkpoint to make a wake proceed.
 Profile changes are measured from live facts and portable content, preserving corrections. Report
 new documents/observations alongside unchanged cycles. No new evidence means no new convergence
 evidence. This release introduces no channel-voice usability threshold or fallback rule.
+
+For a private GitHub profile publication awaiting manual merge, direct the operator to
+the existing ready PR in the private repository. A human administrator must squash
+merge the unchanged proposal. Follow the [publication checks](../operating-procedures.md).
+Never start a separate maintenance run, change the schedule or merge on the operator's
+behalf. The next scheduled pull verifies publication. Preserve pending work on errors.

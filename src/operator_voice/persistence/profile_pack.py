@@ -324,7 +324,7 @@ class PublishOutcome:
 
 _NON_FAST_FORWARD_MARKERS = ("[rejected]", "non-fast-forward", "fetch first", "stale info")
 _PR_RULE_MARKERS = ("gh013", "pull request", "repository rule violations")
-_DEFAULT_PR_WAIT_SECONDS = 600
+_DEFAULT_PR_WAIT_SECONDS = 0
 _PR_POLL_INTERVAL_SECONDS = 15
 
 
@@ -392,6 +392,56 @@ def _wait_for_pr_merge(
     return False
 
 
+def _github_json(*args: str) -> Any:
+    result = _run_gh(*args)
+    if result.returncode:
+        raise ProfilePackError("cannot verify profile publication with GitHub")
+    return json.loads(result.stdout)
+
+
+def _verify_manual_merge(repo_path: Path, slug: str, branch: str, generation: str,
+                         merged: str, parent: str, number: Optional[int]) -> int:
+    """Bind a private squash to the retained local proposal, even after branch deletion."""
+    def commit_info(ref: str) -> tuple[str, str, str]:
+        result = _run_git(repo_path, "show", "-s", "--format=%H %P %T", ref)
+        parts = result.stdout.split()
+        if result.returncode or len(parts) != 3:
+            raise ProfilePackError("expected a retained single-parent publication")
+        return parts[0], parts[1], parts[2]
+
+    source = f"publish/{generation}"
+    head, base, tree = commit_info(f"refs/heads/{source}")
+    if not parent or base != parent or merged == head or commit_info(merged) != (merged, base, tree):
+        raise ProfilePackError("profile squash differs from the recorded parent or proposal tree")
+    fields = "number,headRefOid,baseRefName,baseRefOid,mergeCommit,mergedBy,autoMergeRequest"
+    rows = _github_json("pr", "list", "--repo", slug, "--state", "merged",
+                        "--head", source, "--base", branch, "--json", fields)
+    matches = [r for r in rows if r["headRefOid"] == head and r["baseRefName"] == branch and r["baseRefOid"] == base
+               and (r["mergeCommit"] or {}).get("oid") == merged]
+    if len(matches) != 1 or (number is not None and matches[0]["number"] != number):
+        raise ProfilePackError("cannot identify exact merged profile PR")
+    row = matches[0]
+    pr = _github_json("api", f"repos/{slug}/pulls/{row['number']}")
+    actor = pr["merged_by"] or {}
+    if not (pr["base"]["repo"]["private"] is True and pr["merged"] is True and pr["number"] == row["number"]
+            and pr["merge_commit_sha"] == merged and pr["commits"] == 1
+            and pr["auto_merge"] is None and row["autoMergeRequest"] is None
+            and pr["base"]["ref"] == branch and pr["base"]["sha"] == base
+            and pr["head"]["ref"] == source and pr["head"]["sha"] == head
+            and pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"] == slug
+            and actor.get("type") == "User" and actor.get("login")
+            and row["mergedBy"] and row["mergedBy"]["is_bot"] is False
+            and actor.get("node_id") and actor["node_id"] == (row["mergedBy"] or {}).get("id")
+            and actor["login"] == row["mergedBy"]["login"]):
+        raise ProfilePackError("manual profile PR evidence mismatch")
+    permission = _github_json("api", f"repos/{slug}/collaborators/{actor['login']}/permission")
+    user = permission["user"]
+    if not (permission["permission"] == "admin" and user["type"] == "User"
+            and user["login"] == actor["login"] and user["id"] == actor["id"]):
+        raise ProfilePackError("profile merger must be a human repository administrator")
+    return row["number"]
+
+
 def _published_outcome_if_remote_has_generation(
     repo_path: Path,
     *,
@@ -408,6 +458,10 @@ def _published_outcome_if_remote_has_generation(
     merged_sha = current_remote_head(repo_path, branch)
     if merged_sha is None:
         raise ProfilePackError("profile repo remote head unreadable after PR merge")
+    remote = _origin_remote_url(repo_path)
+    if remote.startswith(("git@github.com:", "https://github.com/")):
+        pr_number = _verify_manual_merge(repo_path, _github_repo_slug(remote), branch, generation_id,
+                                         merged_sha, merged_manifest.get("git_parent_sha"), pr_number)
     return PublishOutcome(
         status=SyncStatus.PUBLISHED,
         pushed_sha=merged_sha,
@@ -415,6 +469,20 @@ def _published_outcome_if_remote_has_generation(
         pr_url=pr_url,
         pr_number=pr_number,
     )
+
+
+_PR_FIELDS = "number,url,state,headRefOid,baseRefName,baseRefOid,isCrossRepository,isDraft,autoMergeRequest"
+
+
+def _check_proposal(repo_path: Path, source: str, branch: str, rows: list) -> None:
+    row = rows[0]
+    retained = _run_git(repo_path, "show", "-s", "--format=%H %P", f"refs/heads/{source}")
+    base = current_remote_head(repo_path, branch)
+    if (len(rows) != 1 or retained.returncode or not base or row["baseRefName"] != branch
+            or row["isCrossRepository"] is not False or row["isDraft"] is not False
+            or row["autoMergeRequest"] is not None or row["baseRefOid"] != base
+            or retained.stdout.split() != [row["headRefOid"], base]):
+        raise ProfilePackError("open profile proposal does not match the recorded head and base")
 
 
 def try_finalize_pending_publication(
@@ -446,14 +514,18 @@ def try_finalize_pending_publication(
 
     publish_branch = f"publish/{generation_id}"
     branch_ref = _run_git(repo_path, "ls-remote", "--heads", "origin", publish_branch)
-    if branch_ref.returncode != 0 or not branch_ref.stdout.strip():
+    if branch_ref.returncode:
+        raise ProfilePackError("could not inspect pending publication branch")
+    if not branch_ref.stdout.strip():
+        if _run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{publish_branch}").returncode == 0:
+            raise ProfilePackError("pending proposal missing remotely; inspect before retrying")
         return None
 
     remote_url = _origin_remote_url(repo_path)
     repo_slug = _github_repo_slug(remote_url)
 
     existing = _run_gh(
-        "pr", "list", "--repo", repo_slug, "--head", publish_branch, "--json", "number,url,state", "--state", "all",
+        "pr", "list", "--repo", repo_slug, "--head", publish_branch, "--json", _PR_FIELDS, "--state", "all",
     )
     if existing.returncode != 0:
         raise ProfilePackError(f"gh pr list failed: {existing.stderr.strip()}")
@@ -473,11 +545,14 @@ def try_finalize_pending_publication(
         )
         if published is not None:
             return published
-        return None
+        raise ProfilePackError("merged profile PR is missing from the fetched branch")
 
     if not open_prs:
+        if prs:
+            raise ProfilePackError("publication PR closed without a verified merge")
         return None
 
+    _check_proposal(repo_path, publish_branch, branch, open_prs)
     pr_number = int(open_prs[0]["number"])
     pr_url = open_prs[0]["url"]
     timeout = _pr_wait_seconds(pr_wait_seconds)
@@ -487,7 +562,7 @@ def try_finalize_pending_publication(
         return PublishOutcome(
             status=SyncStatus.PENDING_PUBLICATION,
             pushed_sha=None,
-            detail=f"PR #{pr_number} still open; merge not complete within {timeout}s",
+            detail=f"PR #{pr_number} awaits manual squash merge by a human repository administrator",
             pr_url=pr_url,
             pr_number=pr_number,
         )
@@ -519,35 +594,37 @@ def deliver_via_pull_request(
     pr_wait_seconds: Optional[int] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> PublishOutcome:
-    """When the profile remote requires PRs (fleet merge-safety ruleset), push a publish branch,
-    open a PR, wait for the governed reviewer App to squash-merge, then realign the clone to
-    ``origin/{branch}``. Never calls ``gh pr merge`` — merge is exclusively the reviewer App's job."""
+    """Stage an immutable proposal for a human administrator to squash merge."""
     remote_url = _origin_remote_url(repo_path)
     repo_slug = _github_repo_slug(remote_url)
     publish_branch = f"publish/{generation_id}"
     commit_sha = _run_git(repo_path, "rev-parse", "HEAD").stdout.strip()
 
-    checkout = _run_git(repo_path, "checkout", "-B", publish_branch, commit_sha)
-    if checkout.returncode != 0:
-        raise ProfilePackError(f"publish branch checkout failed: {checkout.stderr.strip()}")
-
-    push = _run_git(repo_path, "push", "-u", "origin", publish_branch)
-    if push.returncode != 0:
-        combined = push.stdout + push.stderr
-        if any(marker in combined.lower() for marker in _NON_FAST_FORWARD_MARKERS):
-            # The publish branch is disposable staging — updating it after a timed-out PR attempt
-            # must not block a later republish, and must never force-write ``main``.
-            push = _run_git(repo_path, "push", "--force-with-lease", "-u", "origin", publish_branch)
-        if push.returncode != 0:
-            raise ProfilePackError(f"publish branch push failed: {push.stderr.strip()}")
+    repository = _github_json("api", f"repos/{repo_slug}")
+    if repository.get("private") is not True or repository.get("full_name") != repo_slug:
+        raise ProfilePackError("expected the bound private profile repository")
+    retained = _run_git(repo_path, "rev-parse", "--verify", f"refs/heads/{publish_branch}")
+    if retained.returncode:
+        created = _run_git(repo_path, "branch", publish_branch, commit_sha)
+        if created.returncode:
+            raise ProfilePackError("cannot retain local profile proposal")
+    elif retained.stdout.strip() != commit_sha:
+        raise ProfilePackError("refusing to replace an existing profile proposal")
+    remote = _run_git(repo_path, "ls-remote", "--heads", "origin", f"refs/heads/{publish_branch}")
+    if remote.returncode or (remote.stdout.strip() and remote.stdout.split()[0] != commit_sha):
+        raise ProfilePackError("remote profile proposal is unavailable or changed")
+    push = _run_git(repo_path, "push", "origin", f"{commit_sha}:refs/heads/{publish_branch}")
+    if push.returncode:
+        raise ProfilePackError("cannot push profile proposal without overwriting remote work")
 
     existing = _run_gh(
-        "pr", "list", "--repo", repo_slug, "--head", publish_branch, "--json", "number,url", "--state", "open",
+        "pr", "list", "--repo", repo_slug, "--head", publish_branch, "--json", _PR_FIELDS, "--state", "open",
     )
     if existing.returncode != 0:
         raise ProfilePackError(f"gh pr list failed: {existing.stderr.strip()}")
     open_prs = json.loads(existing.stdout or "[]")
     if open_prs:
+        _check_proposal(repo_path, publish_branch, branch, open_prs)
         pr_number = int(open_prs[0]["number"])
         pr_url = open_prs[0]["url"]
     else:
@@ -558,13 +635,12 @@ def deliver_via_pull_request(
             "--base", branch,
             "--title", commit_message,
             "--body", (
-                "## Summary\n"
-                f"- Publish operator voice profile generation `{generation_id}`.\n"
-                "- Exact-parent CAS preserved; encrypted profile objects only.\n\n"
-                "## Test plan\n"
-                "- [ ] `pr-automation / verify` passes\n"
-                "- [ ] Reviewer App arms squash auto-merge\n"
-                "- [ ] After merge: `operator-voice profile-sync_status` reports `PUBLISHED`\n"
+                "## Manual publication\n"
+                "A human repository administrator must squash and merge this PR. "
+                "Confirm the base has not moved and only the intended encrypted profile pack "
+                "and redacted metadata changed. Stop on any discrepancy. "
+                "Do not enable auto-merge or bypass protections.\n\n"
+                "The next profile pull verifies the merge before publication is acknowledged."
             ),
         )
         if create.returncode != 0:
@@ -580,7 +656,7 @@ def deliver_via_pull_request(
         return PublishOutcome(
             status=SyncStatus.PENDING_PUBLICATION,
             pushed_sha=None,
-            detail=f"PR #{pr_number} opened; merge not complete within {timeout}s",
+            detail=f"PR #{pr_number} awaits manual squash merge by a human repository administrator",
             pr_url=pr_url,
             pr_number=pr_number,
         )
@@ -613,7 +689,7 @@ def commit_and_push(
     pr_wait_seconds: Optional[int] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> PublishOutcome:
-    """Commits the working tree and pushes with a PLAIN push (no --force / --force-with-lease).
+    """Stage GitHub generations for manual squash. Other backends use a plain push.
     A non-fast-forward rejection means the remote moved since ``expected_parent_sha`` was read —
     exactly the "exact-parent compare-and-swap" the profile repo README/build plan require. This
     function never retries with a merge or rebase; a conflict is reported, not resolved, per
@@ -636,6 +712,13 @@ def commit_and_push(
 
     diff_check = _run_git(repo_path, "diff", "--cached", "--quiet")
     if diff_check.returncode == 0:
+        if generation_id and _origin_remote_url(repo_path).startswith(("git@github.com:", "https://github.com/")):
+            confirmed = _published_outcome_if_remote_has_generation(
+                repo_path, generation_id=generation_id, branch=branch, detail="verified existing publication",
+            )
+            if confirmed is None:
+                raise ProfilePackError("no matching remote profile generation")
+            return confirmed
         head_sha = _run_git(repo_path, "rev-parse", "HEAD").stdout.strip()
         return PublishOutcome(status=SyncStatus.PUBLISHED, pushed_sha=head_sha, detail="no content changes; nothing to publish")
 
@@ -643,6 +726,11 @@ def commit_and_push(
     if commit.returncode != 0:
         raise ProfilePackError(f"git commit failed: {commit.stderr.strip()}")
 
+    if generation_id and _origin_remote_url(repo_path).startswith(("git@github.com:", "https://github.com/")):
+        return deliver_via_pull_request(
+            repo_path, generation_id=generation_id, branch=branch, commit_message=commit_message,
+            pr_wait_seconds=pr_wait_seconds, cancel_check=cancel_check,
+        )
     push = _run_git(repo_path, "push", "origin", f"HEAD:{branch}")
     if push.returncode != 0:
         combined = push.stdout + push.stderr

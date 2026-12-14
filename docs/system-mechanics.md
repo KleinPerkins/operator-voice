@@ -122,7 +122,8 @@ encrypted Git backend (`profile.remote_bind`), `persistence/profile_pack.py`:
   metadata — never raw text, never keys;
 - encrypts each object (deterministic AEAD, content-addressed: `profile/objects/<sha256[:2]>/<sha256>.enc`)
   so republishing unchanged content is a no-op, not a new commit;
-- delivers via a plain, non-force `git push` — Git's own fast-forward check *is* the compare-and-swap;
+- uses [manual administrator squash](operating-procedures.md) for private GitHub proposals.
+  Other remotes use a plain, non-force `git push` — Git's own fast-forward check *is* the compare-and-swap;
   a divergent remote head is refused, never merged or overwritten by this path (`profile.reconcile`
   handles deterministic disjoint-change merging separately; conflicting corrections always queue for
   review).
