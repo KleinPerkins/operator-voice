@@ -413,10 +413,12 @@ def _verify_manual_merge(repo_path: Path, slug: str, branch: str, generation: st
     head, base, tree = commit_info(f"refs/heads/{source}")
     if not parent or base != parent or merged == head or commit_info(merged) != (merged, base, tree):
         raise ProfilePackError("profile squash differs from the recorded parent or proposal tree")
+    # The immutable parent comes from both Git commits. The APIs must
+    # agree on a base ref snapshot (parent or resulting squash).
     fields = "number,headRefOid,baseRefName,baseRefOid,mergeCommit,mergedBy,autoMergeRequest"
     rows = _github_json("pr", "list", "--repo", slug, "--state", "merged",
                         "--head", source, "--base", branch, "--json", fields)
-    matches = [r for r in rows if r["headRefOid"] == head and r["baseRefName"] == branch and r["baseRefOid"] == base
+    matches = [r for r in rows if r["headRefOid"] == head and r["baseRefName"] == branch and r["baseRefOid"] in (base, merged)
                and (r["mergeCommit"] or {}).get("oid") == merged]
     if len(matches) != 1 or (number is not None and matches[0]["number"] != number):
         raise ProfilePackError("cannot identify exact merged profile PR")
@@ -426,7 +428,7 @@ def _verify_manual_merge(repo_path: Path, slug: str, branch: str, generation: st
     if not (pr["base"]["repo"]["private"] is True and pr["merged"] is True and pr["number"] == row["number"]
             and pr["merge_commit_sha"] == merged and pr["commits"] == 1
             and pr["auto_merge"] is None and row["autoMergeRequest"] is None
-            and pr["base"]["ref"] == branch and pr["base"]["sha"] == base
+            and pr["base"]["ref"] == branch and pr["base"]["sha"] == row["baseRefOid"]
             and pr["head"]["ref"] == source and pr["head"]["sha"] == head
             and pr["head"]["repo"]["full_name"] == pr["base"]["repo"]["full_name"] == slug
             and actor.get("type") == "User" and actor.get("login")
@@ -695,7 +697,7 @@ def commit_and_push(
     branch: str = "main",
     commit_message: str,
     expected_parent_sha: Optional[str],
-    pending_proposal: bool = False,
+    previously_published_sha: Optional[str] = None,
     generation_id: Optional[str] = None,
     pr_wait_seconds: Optional[int] = None,
     cancel_check: Optional[Callable[[], None]] = None,
@@ -726,16 +728,17 @@ def commit_and_push(
         if generation_id and _origin_remote_url(repo_path).startswith(("git@github.com:", "https://github.com/")):
             if _run_git(repo_path, "fetch", "origin").returncode:
                 raise ProfilePackError("cannot refresh profile before verifying unchanged content")
-            if not pending_proposal:
-                # An already synchronized clone can predate manual publication
-                # or belong to a different device. No proposal is being acknowledged.
+            if previously_published_sha:
+                # Only reuse an existing PUBLISHED checkpoint for the same
+                # generation and exact commit. Never promote an unverified clone.
                 remote_head = current_remote_head(repo_path, branch)
                 local = _run_git(repo_path, "rev-parse", "HEAD")
-                if (not remote_head or local.returncode or local.stdout.strip() != remote_head
+                if (remote_head != previously_published_sha or local.returncode
+                        or local.stdout.strip() != remote_head
                         or (read_manifest(repo_path) or {}).get("generation_id") != generation_id):
-                    raise ProfilePackError("unchanged profile is not synchronized with remote")
+                    raise ProfilePackError("published checkpoint does not match remote")
                 return PublishOutcome(status=SyncStatus.PUBLISHED, pushed_sha=remote_head,
-                                      detail="already synchronized; no proposal pending")
+                                      detail="unchanged previously published checkpoint")
             confirmed = _published_outcome_if_remote_has_generation(
                 repo_path, generation_id=generation_id, branch=branch, detail="verified existing publication",
             )

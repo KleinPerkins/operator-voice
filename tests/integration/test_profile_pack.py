@@ -548,15 +548,22 @@ def test_manual_squash_lifecycle(bare_remote, tmp_path, monkeypatch):
     assert resume().pushed_sha == merged
     _run(clone, "update-ref", "refs/remotes/origin/main", base, merged)
     unchanged = profile_pack.commit_and_push(clone, generation_id="gen_test", commit_message="unchanged",
-                                             expected_parent_sha=base, pending_proposal=True)
+                                             expected_parent_sha=base)
     assert unchanged.pushed_sha == merged
     second = tmp_path / "second"
     profile_pack.ensure_clone(second, str(bare_remote))
     assert profile_pack.commit_and_push(second, generation_id="gen_test", commit_message="no changes",
-                                        expected_parent_sha=merged).pushed_sha == merged
+                                        expected_parent_sha=merged, previously_published_sha=merged).pushed_sha == merged
     with pytest.raises(profile_pack.ProfilePackError, match="retained"):
         profile_pack.commit_and_push(second, generation_id="gen_test", commit_message="pending",
-                                     expected_parent_sha=merged, pending_proposal=True)
+                                     expected_parent_sha=merged)
+    with pytest.raises(profile_pack.ProfilePackError, match="checkpoint"):
+        profile_pack.commit_and_push(second, generation_id="gen_test", commit_message="wrong checkpoint",
+                                     expected_parent_sha=merged, previously_published_sha=base)
+    with monkeypatch.context() as patch:
+        patch.setitem(rest["base"], "sha", merged)
+        patch.setitem(graph, "baseRefOid", merged)
+        assert resume().pushed_sha == merged
     for record, key, value in [(permission, "permission", "write"), (user, "type", "Bot"),
                                (user, "id", 2), (rest, "auto_merge", {}), (graph, "autoMergeRequest", {}),
                                (graph, "headRefOid", base), (rest["base"], "sha", head),

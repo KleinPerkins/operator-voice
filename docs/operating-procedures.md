@@ -243,6 +243,8 @@ proposal tree and generation before recording `PUBLISHED`. It requires a matchin
 GitHub User account with current repository admin permission and no auto-merge metadata.
 Those checks cannot prove who used the account or its permission at merge time.
 The operator is responsible for performing the squash manually.
+An unchanged replica can reuse a previously published checkpoint for that exact
+commit and generation. A restored copy alone cannot establish publication.
 Check `profile-sync_status` afterward. If proof is missing or inconsistent, inspect the
 original PR and local clone before continuing. Do not recreate the proposal or reset progress.
 `OVT_PROFILE_PR_WAIT_SECONDS` allows an explicit bounded wait. Other Git backends retain

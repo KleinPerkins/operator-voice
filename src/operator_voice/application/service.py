@@ -2369,8 +2369,9 @@ class OperatorVoiceService:
                     key_generation_id=key_generation_id,
                     git_parent_sha=expected_parent,
                 )
-                pending_sync = store.get_sync_state(conn).publish_status
-                pending_generation_id = store.get_sync_state(conn).local_generation_id
+                prior_sync = store.get_sync_state(conn)
+                pending_sync = prior_sync.publish_status
+                pending_generation_id = prior_sync.local_generation_id
 
             outcome: profile_pack.PublishOutcome | None = None
             preserve_pending_on_conflict = False
@@ -2444,8 +2445,10 @@ class OperatorVoiceService:
                     clone_dir,
                     commit_message=f"publish generation {generation.generation_id}",
                     expected_parent_sha=expected_parent,
-                    pending_proposal=(pending_sync == SyncStatus.PENDING_PUBLICATION
-                                      and pending_generation_id == generation.generation_id),
+                    previously_published_sha=(
+                        prior_sync.exact_parent_sha if pending_sync == SyncStatus.PUBLISHED
+                        and prior_sync.remote_generation_id == generation.generation_id else None
+                    ),
                     generation_id=generation.generation_id,
                     pr_wait_seconds=pr_wait_seconds,
                     cancel_check=_pr_wait_checkpoint,
